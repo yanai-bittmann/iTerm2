@@ -1,0 +1,131 @@
+# Temporary: build and test the left-toolbelt work on GitHub. Mirrors myterm2's
+# build-myterm2.yml. Lives only on the ci-left-toolbelt branch; not part of the PR.
+name: Left Toolbelt Build
+
+on:
+  push:
+    branches: [ci-left-toolbelt]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-left-toolbelt
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode matching the prebuilt dependencies
+        id: xcode
+        run: |
+          want="$(cat last-xcode-version)"
+          echo "Prebuilt deps were built with:"; echo "$want"
+          for app in /Applications/Xcode*.app; do
+            have="$("$app/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null || true)"
+            if [ "$have" == "$want" ]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              echo "match=yes" >> "$GITHUB_OUTPUT"
+              echo "Exact match: $app"
+              exit 0
+            fi
+          done
+          app=""
+          for a in /Applications/Xcode*.app; do
+            v="$("$a/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -1)"
+            echo "$a: $v"
+            case "$v" in "Xcode 27"*) app="$a" ;; esac
+          done
+          if [ -z "$app" ]; then
+            echo "::error::No Xcode 27 on this runner"
+            exit 1
+          fi
+          sudo xcode-select -s "$app/Contents/Developer"
+          echo "match=no" >> "$GITHUB_OUTPUT"
+          echo "::warning::No exact Xcode match; using $app and rebuilding dependencies"
+
+      - name: Rebuild binary dependencies (only when Xcode differs)
+        if: steps.xcode.outputs.match == 'no'
+        run: |
+          brew install cmake autoconf automake libtool pkg-config || true
+          command -v rustup || (curl -sSf https://sh.rustup.rs | sh -s -- -y)
+          export PATH="$HOME/.cargo/bin:$PATH"
+          make deps
+          xcodebuild -version > last-xcode-version
+
+      - name: Brand as myTerm3 and disable auto-update
+        run: |
+          cp plists/release-iTerm2.plist plists/iTerm2.plist
+          pb=/usr/libexec/PlistBuddy
+          $pb -c "Set :CFBundleName myTerm3" plists/iTerm2.plist
+          $pb -c "Add :CFBundleDisplayName string myTerm3" plists/iTerm2.plist 2>/dev/null \
+            || $pb -c "Set :CFBundleDisplayName myTerm3" plists/iTerm2.plist
+          # Point Sparkle at nothing so an official iTerm2 update never replaces this build.
+          for key in SUFeedURL SUFeedURLForFinal SUFeedURLForTesting; do
+            $pb -c "Set :$key https://127.0.0.1/myterm3-no-updates.xml" plists/iTerm2.plist || true
+          done
+          $pb -c "Add :SUEnableAutomaticChecks bool false" plists/iTerm2.plist 2>/dev/null \
+            || $pb -c "Set :SUEnableAutomaticChecks false" plists/iTerm2.plist
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          killall ibtoold 2>/dev/null || true
+          for attempt in 1 2 3; do
+            if xcodebuild -scheme iTerm2 -configuration Deployment \
+                 -destination 'platform=macOS' -skipPackagePluginValidation \
+                 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+                 ARCHS=arm64 ONLY_ACTIVE_ARCH=YES ENABLE_ADDRESS_SANITIZER=NO \
+                 SYMROOT="$PWD/Build" 2>&1 | tee build.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)"; then
+              exit 0
+            fi
+            if grep -q "CompileAssetCatalogVariant failed\|IBPlatformToolFailureException\|The tool closed the connection" build.log; then
+              killall ibtoold AssetCatalogSimulatorAgent 2>/dev/null || true
+              continue
+            fi
+            tail -100 build.log
+            exit 1
+          done
+          exit 1
+
+      - name: Package
+        run: |
+          cd Build/Deployment
+          mv iTerm2.app myTerm3.app
+          codesign --force --deep --sign - myTerm3.app
+          ditto -c -k --keepParent myTerm3.app "$GITHUB_WORKSPACE/myTerm3.zip"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: myTerm3
+          path: myTerm3.zip
+          retention-days: 14
+
+      - name: Run toolbelt tests
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project iTerm2.xcodeproj \
+            -scheme ModernTests \
+            -parallel-testing-enabled NO \
+            -only-testing:ModernTests/iTermToolbeltsTest \
+            -only-testing:ModernTests/iTermLayoutCalculatorTest \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee test.log | grep -E "error:|' failed|Executed|TEST (SUCCEEDED|FAILED)"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            test.log
+          retention-days: 7
