@@ -114,7 +114,7 @@ final class iTermToolbelts: NSObject {
 
     private func updateAssignments() {
         let names = (iTermToolbeltView.configuredTools() as? [String] ?? []).filter {
-            iTermAIMenuItemVisibilityController.toolIsAllowed($0)
+            AIMenuItemVisibilityController.toolIsAllowed($0)
         }
         let sides = names.map { Self.assignedSide(forToolNamed: $0) }
         hasLeftTools = sides.contains(.left)
