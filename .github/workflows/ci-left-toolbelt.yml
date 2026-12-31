@@ -1,0 +1,86 @@
+# Temporary: build and test the left-toolbelt work on GitHub. Mirrors myterm2's
+# build-myterm2.yml. Lives only on the ci-left-toolbelt-fixed branch; not part of the PR.
+name: Left Toolbelt Fixed Placement
+
+on:
+  push:
+    branches: [ci-left-toolbelt-fixed]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-left-toolbelt-fixed
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode matching the prebuilt dependencies
+        id: xcode
+        run: |
+          want="$(cat last-xcode-version)"
+          echo "Prebuilt deps were built with:"; echo "$want"
+          for app in /Applications/Xcode*.app; do
+            have="$("$app/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null || true)"
+            if [ "$have" == "$want" ]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              echo "match=yes" >> "$GITHUB_OUTPUT"
+              echo "Exact match: $app"
+              exit 0
+            fi
+          done
+          app=""
+          for a in /Applications/Xcode*.app; do
+            v="$("$a/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -1)"
+            echo "$a: $v"
+            case "$v" in "Xcode 27"*) app="$a" ;; esac
+          done
+          if [ -z "$app" ]; then
+            echo "::error::No Xcode 27 on this runner"
+            exit 1
+          fi
+          sudo xcode-select -s "$app/Contents/Developer"
+          echo "match=no" >> "$GITHUB_OUTPUT"
+          echo "::warning::No exact Xcode match; using $app and rebuilding dependencies"
+
+      - name: Rebuild binary dependencies (only when Xcode differs)
+        if: steps.xcode.outputs.match == 'no'
+        run: |
+          brew install cmake autoconf automake libtool pkg-config || true
+          command -v rustup || (curl -sSf https://sh.rustup.rs | sh -s -- -y)
+          export PATH="$HOME/.cargo/bin:$PATH"
+          make deps
+          xcodebuild -version > last-xcode-version
+
+      - name: Run toolbelt tests
+        env:
+          TEST_RUNNER_ITERM2_ONSCREEN_TESTS: "1"
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project iTerm2.xcodeproj \
+            -scheme ModernTests \
+            -parallel-testing-enabled NO \
+            -only-testing:ModernTests/iTermToolbeltsTest \
+            -only-testing:ModernTests/iTermLayoutCalculatorTest \
+            -only-testing:ModernTests/LeftToolbeltWindowTests \
+            -only-testing:ModernTests/LeftTabBarWidthTests \
+            -only-testing:ModernTests/WindowCascadeTests \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee test.log | grep -E "error:|' (passed|failed|skipped)|Executed|TEST (SUCCEEDED|FAILED)|(oolbelt|PseudoTerminal|RootTerminalView|LayoutCalculator)[^ ]*:[0-9]+:[0-9]+: warning:"
+
+      - name: Upload build log on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            test.log
+          retention-days: 7
